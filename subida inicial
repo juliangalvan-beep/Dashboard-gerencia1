@@ -1,0 +1,716 @@
+import React, { useState, useEffect, useCallback } from "react";
+import Papa from "papaparse";
+import {
+  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+  BarChart, Bar, Legend
+} from "recharts";
+import { Home, Bot, Send, Loader2 } from "lucide-react";
+
+// ============================================================================
+// ENLACES DIRECTOS A GOOGLE SHEETS (Se actualiza solo)
+// ============================================================================
+// Link de la solapa DASHBOARD para lectura limpia de saldos
+const URL_DASHBOARD = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRRe4w0hfSNtTVzoMNxLMfM7NW75yJ4WvOyW51WtG374sof9v-Cs3ooO8-YQOC9rzr_MLk4sB4dtzU_/pub?gid=2033900240&single=true&output=csv";
+const URL_FF = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRRe4w0hfSNtTVzoMNxLMfM7NW75yJ4WvOyW51WtG374sof9v-Cs3ooO8-YQOC9rzr_MLk4sB4dtzU_/pub?gid=2103159022&single=true&output=csv";
+const URL_GASTOS = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRRe4w0hfSNtTVzoMNxLMfM7NW75yJ4WvOyW51WtG374sof9v-Cs3ooO8-YQOC9rzr_MLk4sB4dtzU_/pub?gid=1505993397&single=true&output=csv";
+
+const BANK_COLORS = {
+  Nacion: "#2563A8",
+  GaliciaCC: "#E86A1C",
+  GaliciaCCE: "#E86A1C",
+  Provincia: "#2E7D46",
+  Santander: "#C8102E",
+};
+
+const REFRESH_MS = 5 * 60 * 1000; // Auto-refresco cada 5 minutos
+
+const stripAccents = (s) => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+const norm = (s) => stripAccents(s).toLowerCase().trim();
+
+function parseNum(raw) {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (s === "") return null;
+  const compact = s.replace(/\s+/g, "");
+  if (/^[a-zA-Z$]*-+$/.test(compact)) return 0;
+  let clean = compact.replace(/[^0-9,.\-]/g, "");
+  if (clean === "" || clean === "-") return null;
+  const neg = clean.startsWith("-");
+  if (neg) clean = clean.slice(1);
+  if (clean.includes(".") && clean.includes(",")) {
+    clean = clean.replace(/\./g, "").replace(",", ".");
+  } else if (clean.includes(",")) {
+    clean = clean.replace(",", ".");
+  }
+  const n = parseFloat(clean);
+  if (!Number.isFinite(n)) return null;
+  return neg ? -n : n;
+}
+
+function cellsEqual(grid, r, c, target) {
+  if (!grid[r] || grid[r][c] === undefined) return false;
+  return norm(grid[r][c]) === norm(target);
+}
+function cellIncludes(grid, r, c, target) {
+  if (!grid[r] || grid[r][c] === undefined) return false;
+  return norm(grid[r][c]).includes(norm(target));
+}
+
+function findHeader(grid, text) {
+  for (let r = 0; r < grid.length; r++) {
+    for (let c = 0; c < (grid[r] ? grid[r].length : 0); c++) {
+      if (cellIncludes(grid, r, c, text)) return { r, c };
+    }
+  }
+  return null;
+}
+
+function parseBancos(grid) {
+  let saldos = {
+    nacion: null,
+    galiciaCC: null,
+    galiciaCCE: null,
+    provincia: null,
+    santander: null,
+    cajaPesos: null,
+    cajaUsd: null,
+  };
+
+  // Escanea toda la grilla de la solapa Dashboard
+  for (let r = 0; r < grid.length; r++) {
+    if (!grid[r]) continue;
+    
+    for (let c = 0; c < grid[r].length; c++) {
+      const cell = norm(grid[r][c]);
+      if (!cell) continue;
+
+      // Busca las palabras clave y lee la celda inmediatamente a la DERECHA (c + 1)
+      if (cell === "nacion" || cell === "banco nacion") {
+        saldos.nacion = parseNum(grid[r][c + 1]);
+      } 
+      else if (cell === "galicia ars" || cell === "galicia cc" || cell === "banco galicia ars") {
+        saldos.galiciaCC = parseNum(grid[r][c + 1]);
+      }
+      else if (cell === "galicia usd" || cell === "galicia cce" || cell === "banco galicia usd") {
+        saldos.galiciaCCE = parseNum(grid[r][c + 1]);
+      }
+      else if (cell === "provincia" || cell === "banco provincia") {
+        saldos.provincia = parseNum(grid[r][c + 1]);
+      }
+      else if (cell === "santander" || cell === "banco santander") {
+        saldos.santander = parseNum(grid[r][c + 1]);
+      }
+      // Para cajas, buscamos los nombres exactos que me pasaste
+      else if (cell === "caja pesos" || cell === "ars" || cell === "caja ars") {
+        saldos.cajaPesos = parseNum(grid[r][c + 1]);
+      }
+      else if (cell === "caja usd" || cell === "usd") {
+        saldos.cajaUsd = parseNum(grid[r][c + 1]);
+      }
+    }
+  }
+
+  return saldos;
+}
+
+function parseFFBlock(grid, bankHeaderText) {
+  const h = findHeader(grid, bankHeaderText);
+  if (!h) return { saldoActual: null, rendimientoAcum: 0, serie: [] };
+  const c0 = h.c;
+  const colFecha = c0, colSaldo = c0 + 4, colRend = c0 + 6;
+  let saldoActual = null;
+  let rendimientoAcum = 0;
+  const serie = [];
+  for (let r = h.r + 2; r < grid.length; r++) {
+    const fecha = grid[r] ? grid[r][colFecha] : undefined;
+    if (fecha === undefined || fecha === null || String(fecha).trim() === "") {
+      if (serie.length > 0) break;
+      continue;
+    }
+    const saldo = parseNum(grid[r][colSaldo]);
+    const rend = parseNum(grid[r][colRend]);
+    if (saldo !== null) {
+      saldoActual = saldo;
+      serie.push({ fecha: String(fecha).trim(), saldo });
+    }
+    if (rend !== null) rendimientoAcum += rend;
+  }
+  return { saldoActual, rendimientoAcum, serie };
+}
+
+function parseFF(grid) {
+  return {
+    galicia: parseFFBlock(grid, "banco galicia"),
+    santander: parseFFBlock(grid, "banco santander"),
+  };
+}
+
+function parseGastosBancarios(grid) {
+  let ahorro = { movimientos: 0, montoTotal: 0, ahorroIIBB: 0, ahorroImpCredito: 0, ahorroImpDebito: 0, ahorroTotal: 0, ultimo: null };
+  outer:
+  for (let r = 0; r < grid.length; r++) {
+    for (let c = 0; c < (grid[r] ? grid[r].length : 0); c++) {
+      if (cellsEqual(grid, r, c, "fecha") && cellIncludes(grid, r, c + 1, "e.cheq")) {
+        const c0 = c;
+        for (let rr = r + 1; rr < grid.length; rr++) {
+          const fecha = grid[rr] ? grid[rr][c0] : undefined;
+          if (fecha === undefined || fecha === null || String(fecha).trim() === "") break;
+          const importe = parseNum(grid[rr][c0 + 2]) || 0;
+          const aIIBB = parseNum(grid[rr][c0 + 3]) || 0;
+          const aCred = parseNum(grid[rr][c0 + 4]) || 0;
+          const aDeb = parseNum(grid[rr][c0 + 5]) || 0;
+          const aTot = parseNum(grid[rr][c0 + 6]) || 0;
+          ahorro.movimientos += 1;
+          ahorro.montoTotal += importe;
+          ahorro.ahorroIIBB += aIIBB;
+          ahorro.ahorroImpCredito += aCred;
+          ahorro.ahorroImpDebito += aDeb;
+          ahorro.ahorroTotal += aTot;
+          ahorro.ultimo = { fecha: String(fecha).trim(), importe, ahorro: aTot };
+        }
+        break outer;
+      }
+    }
+  }
+
+  const cuponCell = (() => {
+    for (let r = 0; r < grid.length; r++) {
+      for (let c = 0; c < (grid[r] ? grid[r].length : 0); c++) {
+        if (cellsEqual(grid, r, c, "cupon")) return { r, c };
+      }
+    }
+    return null;
+  })();
+
+  let retenciones = null;
+  if (cuponCell) {
+    const c0 = cuponCell.c;
+    const cupon = parseNum(grid[cuponCell.r][c0 + 1]);
+    retenciones = { cupon, retencionIVA: null, iva21: null, ivaPercepcion: null, retGanancias: null, regIIBB25: null, regIIBB05: null };
+    for (let r = cuponCell.r + 1; r <= cuponCell.r + 12 && r < grid.length; r++) {
+      const label = norm(grid[r] ? grid[r][c0] : "");
+      const val = parseNum(grid[r] ? grid[r][c0 + 1] : null);
+      if (!label) continue;
+      if (label.includes("retencion iva")) retenciones.retencionIVA = val;
+      else if (label.includes("percepcion")) retenciones.ivaPercepcion = val;
+      else if (label.includes("iva") && (label.includes("21") )) retenciones.iva21 = val;
+      else if (label.includes("ganancias")) retenciones.retGanancias = val;
+      else if (label.includes("2,5") || label.includes("2.5")) retenciones.regIIBB25 = val;
+      else if (label.includes("0,5") || label.includes("0.5")) retenciones.regIIBB05 = val;
+    }
+  }
+
+  return { ahorro, retenciones };
+}
+
+function csvTextToGrid(text) {
+  const rows = [];
+  let currentRow = [];
+  let currentCell = '';
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (inQuotes) {
+      if (char === '"' && text[i + 1] === '"') {
+        currentCell += '"';
+        i++;
+      } else if (char === '"') {
+        inQuotes = false;
+      } else {
+        currentCell += char;
+      }
+    } else {
+      if (char === '"') {
+        inQuotes = true;
+      } else if (char === ',') {
+        currentRow.push(currentCell);
+        currentCell = '';
+      } else if (char === '\n' || char === '\r') {
+        currentRow.push(currentCell);
+        rows.push(currentRow);
+        currentRow = [];
+        currentCell = '';
+        if (char === '\r' && text[i + 1] === '\n') i++;
+      } else {
+        currentCell += char;
+      }
+    }
+  }
+  if (currentCell !== '' || currentRow.length > 0) {
+    currentRow.push(currentCell);
+    rows.push(currentRow);
+  }
+  return rows;
+}
+// ---------------- Componentes Gráficos ----------------
+const fmtARS = (n) => n === null || n === undefined ? "—" : (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString("es-AR", { maximumFractionDigits: 0 });
+const fmtUSD = (n) => n === null || n === undefined ? "—" : (n < 0 ? "-US$" : "US$") + Math.abs(n).toLocaleString("es-AR", { maximumFractionDigits: 0 });
+
+const BankLogo = ({ banco, color, code }) => {
+  const [imgError, setImgError] = useState(false);
+  
+  const getLogoUrl = (name) => {
+    const n = name.toLowerCase();
+    if (n.includes("galicia")) return "https://www.google.com/s2/favicons?domain=bancogalicia.com&sz=128";
+    if (n.includes("nacion") || n.includes("nación")) return "https://www.google.com/s2/favicons?domain=bna.com.ar&sz=128";
+    if (n.includes("provincia")) return "https://www.google.com/s2/favicons?domain=bancoprovincia.com.ar&sz=128";
+    if (n.includes("santander")) return "https://www.google.com/s2/favicons?domain=santander.com.ar&sz=128";
+    return null;
+  };
+
+  const url = getLogoUrl(banco);
+
+  if (!url || imgError) {
+    return <Badge code={code} color={color} />;
+  }
+
+  return (
+    <div style={{ width: 40, height: 40, borderRadius: 8, background: "#fff", border: "1px solid #E3E1D9", display: "flex", alignItems: "center", justifyContent: "center", padding: 4, flexShrink: 0 }}>
+      <img src={url} alt={banco} style={{ width: "100%", height: "100%", objectFit: "contain" }} onError={() => setImgError(true)} />
+    </div>
+  );
+};
+
+function Badge({ code, color }) {
+  return (
+    <div style={{
+      width: 40, height: 40, borderRadius: 8, background: color,
+      display: "flex", alignItems: "center", justifyContent: "center",
+      color: "#fff", fontFamily: "'IBM Plex Mono', monospace", fontWeight: 700, fontSize: 13,
+      flexShrink: 0,
+    }}>{code}</div>
+  );
+}
+
+function KpiCard({ label, value, sub, tone = "ink" }) {
+  const toneMap = { ink: "#0E2238", gold: "#8A6A16", green: "#2F6B49", red: "#A23B3B" };
+  return (
+    <div style={{ background: "#FFFFFF", border: "1px solid #E3E1D9", borderRadius: 4, padding: "18px 20px", minWidth: 200, flex: "1 1 200px" }}>
+      <div style={{ fontFamily: "'IBM Plex Sans', sans-serif", fontSize: 11, letterSpacing: "0.08em", textTransform: "uppercase", color: "#7A7566", marginBottom: 8 }}>{label}</div>
+      <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 24, fontWeight: 600, color: toneMap[tone], lineHeight: 1.15 }}>{value}</div>
+      {sub && <div style={{ fontFamily: "'IBM Plex Sans', sans-serif", fontSize: 12, color: "#9A9484", marginTop: 6 }}>{sub}</div>}
+    </div>
+  );
+}
+
+function SectionTitle({ eyebrow, title }) {
+  return (
+    <div style={{ marginBottom: 18, marginTop: 8 }}>
+      <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 11, letterSpacing: "0.12em", textTransform: "uppercase", color: "#B8912F", marginBottom: 4 }}>{eyebrow}</div>
+      <div style={{ fontFamily: "'IBM Plex Sans', sans-serif", fontSize: 20, fontWeight: 600, color: "#0E2238" }}>{title}</div>
+    </div>
+  );
+}
+
+function Panel({ children, style }) {
+  return <div style={{ background: "#FFFFFF", border: "1px solid #E3E1D9", borderRadius: 4, padding: 20, ...style }}>{children}</div>;
+}
+
+function BancoRow({ code, color, nombre, solapa, moneda, saldo }) {
+  const negativo = typeof saldo === "number" && saldo < 0;
+  return (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "14px 4px", borderBottom: "1px solid #EFEDE4", gap: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+        <BankLogo banco={nombre} color={color} code={code} />
+        <div>
+          <div style={{ fontFamily: "'IBM Plex Sans', sans-serif", fontSize: 14, color: "#0E2238", fontWeight: 500 }}>{nombre}</div>
+          <div style={{ fontFamily: "'IBM Plex Sans', sans-serif", fontSize: 11, color: "#9A9484", marginTop: 2 }}>Solapa: {solapa}</div>
+        </div>
+      </div>
+      <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 16, fontWeight: 600, color: negativo ? "#A23B3B" : "#0E2238" }}>
+        {moneda === "USD" ? fmtUSD(saldo) : fmtARS(saldo)}
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// APLICACIÓN PRINCIPAL
+// ============================================================================
+
+const TABS = ["Resumen", "Bancos", "Fondos FIMA", "Gastos bancarios", "Asistente IA"];
+
+export default function PanelTesoreriaConectado() {
+  const [tab, setTab] = useState("Resumen");
+  const [data, setData] = useState(null);
+  const [lastUpdated, setLastUpdated] = useState(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState("");
+
+  // --- ESTADOS PARA ASISTENTE IA ---
+  const [chatHistory, setChatHistory] = useState([
+    { role: "model", parts: [{ text: "¡Hola! Soy tu Asesor Financiero IA equipado con el motor de Gemini. Analizo los datos en tiempo real de tu tesorería. ¿En qué te puedo ayudar hoy? Por ejemplo, puedes pedirme un 'Resumen ejecutivo de la liquidez actual'." }] }
+  ]);
+  const [chatInput, setChatInput] = useState("");
+  const [isAiLoading, setIsAiLoading] = useState(false);
+
+  const fetchData = useCallback(async () => {
+    setIsLoading(true);
+    setErrorMsg("");
+    try {
+      const [resDashboard, resFF, resGastos] = await Promise.all([
+        fetch(URL_DASHBOARD),
+        fetch(URL_FF),
+        fetch(URL_GASTOS)
+      ]);
+
+      const textDashboard = await resDashboard.text();
+      const textFF = await resFF.text();
+      const textGastos = await resGastos.text();
+
+      const dashboardGrid = csvTextToGrid(textDashboard);
+      const ffGrid = csvTextToGrid(textFF);
+      const gastosGrid = csvTextToGrid(textGastos);
+
+      const bancos = parseBancos(dashboardGrid);
+      const ff = parseFF(ffGrid);
+      const gastos = parseGastosBancarios(gastosGrid);
+
+      setData({ bancos, ff, gastos });
+      setLastUpdated(new Date());
+    } catch (e) {
+      console.error(e);
+      setErrorMsg("Error al conectar con Google Sheets. Verifique su conexión.");
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchData(); 
+    const interval = setInterval(fetchData, REFRESH_MS); 
+    return () => clearInterval(interval);
+  }, [fetchData]);
+
+  if (isLoading && !data) {
+    return (
+      <div style={{ minHeight: "100vh", background: "#F6F5F0", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", fontFamily: "'IBM Plex Sans', sans-serif", color: "#0E2238" }}>
+        <h2 style={{fontSize: 22, fontWeight: 600}}>Conectando con Google Sheets...</h2>
+        <p style={{color: "#7A7566", marginTop: 8}}>Descargando datos en vivo de Finanzas</p>
+      </div>
+    );
+  }
+
+  if (errorMsg && !data) {
+    return (
+      <div style={{ minHeight: "100vh", background: "#F6F5F0", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'IBM Plex Sans', sans-serif", color: "#A23B3B" }}>
+        {errorMsg} <br/><button onClick={fetchData} style={{marginTop: 15, padding: "8px 16px", cursor:"pointer"}}>Reintentar</button>
+      </div>
+    );
+  }
+
+  const { bancos, ff, gastos } = data;
+
+  const bankRows = [
+    { code: "NAC", color: BANK_COLORS.Nacion, nombre: "Banco Nación", solapa: "BANCOS", moneda: "ARS", saldo: bancos.nacion },
+    { code: "GAL", color: BANK_COLORS.GaliciaCC, nombre: "Banco Galicia ARS", solapa: "BANCOS", moneda: "ARS", saldo: bancos.galiciaCC },
+    { code: "GAL", color: BANK_COLORS.GaliciaCCE, nombre: "Banco Galicia USD", solapa: "BANCOS", moneda: "USD", saldo: bancos.galiciaCCE },
+    { code: "PBA", color: BANK_COLORS.Provincia, nombre: "Banco Provincia", solapa: "BANCOS", moneda: "ARS", saldo: bancos.provincia },
+    { code: "SAN", color: BANK_COLORS.Santander, nombre: "Banco Santander", solapa: "BANCOS", moneda: "ARS", saldo: bancos.santander },
+  ];
+
+  const totalBancosARS = [bancos.nacion, bancos.galiciaCC, bancos.provincia, bancos.santander].reduce((a, b) => a + (b || 0), 0);
+  const totalBancosUSD = bancos.galiciaCCE || 0;
+
+  const monthlyLast = (serie) => {
+    const map = new Map();
+    for (const p of serie) {
+      const d = new Date(p.fecha);
+      if (isNaN(d.getTime())) continue;
+      const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+      map.set(key, p.saldo);
+    }
+    return map;
+  };
+  const galMonthly = monthlyLast(ff.galicia.serie);
+  const sanMonthly = monthlyLast(ff.santander.serie);
+  const allMonths = Array.from(new Set([...galMonthly.keys(), ...sanMonthly.keys()])).sort();
+  const chartData = allMonths.map((m) => ({ mes: m, Galicia: galMonthly.has(m) ? galMonthly.get(m) : null, Santander: sanMonthly.has(m) ? sanMonthly.get(m) : null }));
+  const chartUsable = allMonths.length > 0;
+
+  const ahorroBreakdown = [
+    { concepto: "Ahorro IIBB", monto: gastos.ahorro.ahorroIIBB },
+    { concepto: "Ahorro Imp. Crédito", monto: gastos.ahorro.ahorroImpCredito },
+    { concepto: "Ahorro Imp. Débito", monto: gastos.ahorro.ahorroImpDebito },
+  ];
+
+  const ret = gastos.retenciones;
+  const totalRetenciones = ret
+    ? [ret.retencionIVA, ret.iva21, ret.ivaPercepcion, ret.retGanancias, ret.regIIBB25, ret.regIIBB05].reduce((a, b) => a + (b || 0), 0)
+    : null;
+
+  const handleSendMessage = async () => {
+    if (!chatInput.trim()) return;
+
+    const newUserMsg = { role: "user", parts: [{ text: chatInput }] };
+    const updatedHistory = [...chatHistory, newUserMsg];
+    setChatHistory(updatedHistory);
+    setChatInput("");
+    setIsAiLoading(true);
+
+    // 1. Armamos el contexto inyectando los datos vivos del panel
+    const contextData = `
+      --- DATOS FINANCIEROS EN TIEMPO REAL (EMPRESA SMALL & BIG) ---
+      TOTAL BANCOS ARS: ${fmtARS(totalBancosARS)}
+      TOTAL BANCOS USD: ${fmtUSD(totalBancosUSD)}
+      CAJA EFECTIVO ARS: ${fmtARS(bancos.cajaPesos)}
+      CAJA EFECTIVO USD: ${fmtUSD(bancos.cajaUsd)}
+      FONDO FIMA Galicia (Saldo): ${fmtARS(ff.galicia.saldoActual)}
+      FONDO FIMA Santander (Saldo): ${fmtARS(ff.santander.saldoActual)}
+      Ahorro Impositivo (Cheques): ${fmtARS(gastos.ahorro.ahorroTotal)}
+      --------------------------------------------------------------
+    `;
+
+    const payload = {
+      contents: updatedHistory,
+      systemInstruction: {
+        parts: [{ text: `Eres el CFO (Director Financiero) experto y Asistente de Inteligencia Artificial para la gerencia de la empresa 'Small & Big'. Tienes acceso a los datos financieros exactos en tiempo real que se te proveen a continuación. Responde a las consultas del gerente de manera analítica, estratégica, concisa, y con tono muy profesional. Nunca inventes datos numéricos, usa los de este bloque:\n${contextData}` }]
+      }
+    };
+
+    try {
+      const apiKey = ""; // API Key proveída por el entorno Canvas de forma automática
+      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+      const response = await fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const result = await response.json();
+      
+      const candidate = result.candidates?.[0];
+      if (candidate && candidate.content?.parts?.[0]?.text) {
+        setChatHistory(prev => [...prev, candidate.content]);
+      } else {
+        setChatHistory(prev => [...prev, { role: "model", parts: [{ text: "Lo siento, hubo un problema al generar mi análisis." }] }]);
+      }
+    } catch (e) {
+      console.error("Gemini Error:", e);
+      setChatHistory(prev => [...prev, { role: "model", parts: [{ text: "Error de red: No me pude comunicar con los servidores centrales de IA." }] }]);
+    }
+    setIsAiLoading(false);
+  };
+
+  const AsistenteIAView = () => (
+    <div className="space-y-6 animate-fade-in">
+      <SectionTitle eyebrow="Inteligencia Artificial" title="Asesor Financiero Gémini" />
+      <Panel style={{ display: 'flex', flexDirection: 'column', height: '650px', padding: '16px', background: '#FDFDFC' }}>
+        
+        <div style={{ flex: 1, overflowY: 'auto', paddingRight: '12px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          {chatHistory.map((msg, idx) => {
+            const isModel = msg.role === "model";
+            return (
+              <div key={idx} style={{ display: 'flex', justifyContent: isModel ? 'flex-start' : 'flex-end' }}>
+                <div style={{
+                  maxWidth: '85%',
+                  padding: '16px 20px',
+                  borderRadius: isModel ? '12px 12px 12px 2px' : '12px 12px 2px 12px',
+                  background: isModel ? '#F6F5F0' : '#0E2238',
+                  color: isModel ? '#0E2238' : '#FFFFFF',
+                  border: isModel ? '1px solid #E3E1D9' : 'none',
+                  fontSize: '14.5px',
+                  lineHeight: '1.6',
+                  boxShadow: '0 2px 4px rgba(0,0,0,0.02)'
+                }}>
+                  {isModel && <div style={{ display: 'flex', alignItems: 'center', marginBottom: '8px', color: '#2F6B49', fontWeight: 600, fontSize: '13px' }}><Bot size={16} style={{ marginRight: '6px' }} />Asistente IA</div>}
+                  <span style={{ whiteSpace: 'pre-wrap' }}>{msg.parts[0].text}</span>
+                </div>
+              </div>
+            );
+          })}
+          {isAiLoading && (
+            <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
+              <div style={{ padding: '16px 20px', borderRadius: '12px 12px 12px 2px', background: '#F6F5F0', border: '1px solid #E3E1D9' }}>
+                <Loader2 size={18} className="animate-spin text-emerald-600" />
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div style={{ marginTop: '20px', display: 'flex', gap: '12px' }}>
+          <input 
+            type="text" 
+            value={chatInput}
+            onChange={(e) => setChatInput(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && handleSendMessage()}
+            placeholder="Pregúntale a la IA sobre la liquidez, recomendaciones para saldos u otras consultas..."
+            style={{
+              flex: 1, padding: '14px 18px', borderRadius: '8px', border: '1px solid #E3E1D9',
+              fontSize: '14px', fontFamily: "'IBM Plex Sans', sans-serif", outline: 'none'
+            }}
+          />
+          <button 
+            onClick={handleSendMessage}
+            disabled={isAiLoading || !chatInput.trim()}
+            style={{
+              padding: '12px 24px', borderRadius: '8px', background: '#0E2238', color: '#FFF',
+              border: 'none', cursor: isAiLoading || !chatInput.trim() ? 'not-allowed' : 'pointer',
+              display: 'flex', alignItems: 'center', justifyContent: 'center', opacity: isAiLoading || !chatInput.trim() ? 0.7 : 1,
+              transition: 'all 0.2s'
+            }}
+          >
+            <Send size={18} />
+          </button>
+        </div>
+      </Panel>
+    </div>
+  );
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#F6F5F0", fontFamily: "'IBM Plex Sans', sans-serif", padding: "28px 20px 60px" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap');
+        * { box-sizing: border-box; }
+      `}</style>
+
+      <div style={{ maxWidth: 1080, margin: "0 auto" }}>
+        
+        {/* HEADER LIMPIO (Sin Logo S&B) */}
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", flexWrap: "wrap", gap: 12, borderBottom: "2px solid #0E2238", paddingBottom: 16, marginBottom: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+            <div>
+              <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 11, letterSpacing: "0.14em", textTransform: "uppercase", color: "#B8912F", marginBottom: 6 }}>Panel de Tesorería</div>
+              <h1 style={{ fontSize: 28, fontWeight: 700, color: "#0E2238", margin: 0 }}>Bancos, Caja y Fondos FIMA</h1>
+            </div>
+          </div>
+          <div style={{ textAlign: "right" }}>
+            <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 12, color: "#2F6B49", fontWeight: 600 }}>● Sincronizado en línea</div>
+            <div style={{ fontSize: 11.5, color: "#9A9484", marginTop: 2 }}>
+              {lastUpdated ? "Actualizado: " + lastUpdated.toLocaleTimeString("es-AR") : ""}
+            </div>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginBottom: 20 }}>
+          <button onClick={fetchData} disabled={isLoading} style={{ fontSize: 12, fontFamily: "'IBM Plex Sans', sans-serif", padding: "7px 14px", borderRadius: 3, border: "1px solid #E3E1D9", background: isLoading ? "#E3E1D9" : "#fff", color: "#0E2238", cursor: isLoading ? "wait" : "pointer" }}>
+            {isLoading ? "Actualizando..." : "Forzar Actualización"}
+          </button>
+        </div>
+
+        {/* TABS */}
+        <div style={{ display: "flex", gap: 4, marginBottom: 28, flexWrap: "wrap" }}>
+          {TABS.map((t) => (
+            <button key={t} onClick={() => setTab(t)} style={{
+              fontFamily: "'IBM Plex Sans', sans-serif", fontSize: 13, fontWeight: 600, padding: "9px 16px", borderRadius: 3,
+              border: "1px solid " + (tab === t ? "#0E2238" : "#E3E1D9"),
+              background: tab === t ? "#0E2238" : "#FFFFFF", color: tab === t ? "#F6F5F0" : "#7A7566", cursor: "pointer",
+            }}>{t}</button>
+          ))}
+        </div>
+
+        {/* ---------------- RESUMEN ---------------- */}
+        {tab === "Resumen" && (
+          <div>
+            <SectionTitle eyebrow="Vista consolidada" title="Disponibilidad general" />
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 10 }}>
+              <KpiCard label="Bancos (ARS)" value={fmtARS(totalBancosARS)} sub="Nación + Galicia CC$ + Provincia + Santander" tone={totalBancosARS < 0 ? "red" : "ink"} />
+              <KpiCard label="Bancos (USD)" value={fmtUSD(totalBancosUSD)} sub="Galicia CCE USD" />
+              <KpiCard label="Caja efectivo (ARS)" value={fmtARS(bancos.cajaPesos)} sub="Caja administración" />
+              <KpiCard label="Caja efectivo (USD)" value={fmtUSD(bancos.cajaUsd)} sub="Caja administración" />
+              <KpiCard label="FIMA vigente" value={fmtARS(ff.santander.saldoActual)} sub="Santander Valores (posición activa)" tone="gold" />
+              <KpiCard label="Ahorro impositivo acum." value={fmtARS(gastos.ahorro.ahorroTotal)} sub="Cheques depositados Santander Valores" tone="green" />
+            </div>
+            <div style={{ fontSize: 11.5, color: "#9A9484", marginTop: 8 }}>
+              El detalle saldo por saldo está en la solapa "Bancos" de este panel.
+            </div>
+          </div>
+        )}
+
+        {/* ---------------- BANCOS ---------------- */}
+        {tab === "Bancos" && (
+          <div>
+            <SectionTitle eyebrow="Solapa BANCOS" title="Saldo por banco" />
+            <Panel style={{ marginBottom: 20 }}>
+              {bankRows.map((b, i) => <BancoRow key={b.nombre + i} {...b} />)}
+            </Panel>
+          </div>
+        )}
+
+        {/* ---------------- FONDOS FIMA ---------------- */}
+        {tab === "Fondos FIMA" && (
+          <div>
+            <SectionTitle eyebrow="Solapa FF" title="Fondos FIMA" />
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 24 }}>
+              <Panel style={{ flex: "1 1 320px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
+                  <Badge code="GAL" color={BANK_COLORS.GaliciaCC} />
+                  <div style={{ fontSize: 13, fontWeight: 600, color: "#0E2238" }}>Banco Galicia</div>
+                </div>
+                <div style={{ fontSize: 11, color: "#9A9484", marginBottom: 2 }}>Saldo actual</div>
+                <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 22, fontWeight: 600, color: (ff.galicia.saldoActual || 0) > 0 ? "#2F6B49" : "#0E2238", marginBottom: 12 }}>
+                  {fmtARS(ff.galicia.saldoActual)}
+                </div>
+                <div style={{ fontSize: 11, color: "#9A9484", marginBottom: 2 }}>Rendimiento acumulado</div>
+                <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 16, fontWeight: 600, color: "#8A6A16" }}>
+                  {fmtARS(ff.galicia.rendimientoAcum)}
+                </div>
+              </Panel>
+              <Panel style={{ flex: "1 1 320px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
+                  <Badge code="SAN" color={BANK_COLORS.Santander} />
+                  <div style={{ fontSize: 13, fontWeight: 600, color: "#0E2238" }}>Santander Valores</div>
+                </div>
+                <div style={{ fontSize: 11, color: "#9A9484", marginBottom: 2 }}>Saldo actual</div>
+                <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 22, fontWeight: 600, color: (ff.santander.saldoActual || 0) > 0 ? "#2F6B49" : "#0E2238", marginBottom: 12 }}>
+                  {fmtARS(ff.santander.saldoActual)}
+                </div>
+                <div style={{ fontSize: 11, color: "#9A9484", marginBottom: 2 }}>Rendimiento acumulado</div>
+                <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 16, fontWeight: 600, color: "#8A6A16" }}>
+                  {fmtARS(ff.santander.rendimientoAcum)}
+                </div>
+              </Panel>
+            </div>
+
+            <SectionTitle eyebrow="Evolución" title="Saldo mensual del fondo (fin de mes)" />
+            <Panel>
+              {chartUsable ? (
+                <ResponsiveContainer width="100%" height={280}>
+                  <LineChart data={chartData} margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#EFEDE4" />
+                    <XAxis dataKey="mes" tick={{ fontSize: 11, fill: "#7A7566" }} />
+                    <YAxis tick={{ fontSize: 11, fill: "#7A7566" }} tickFormatter={(v) => (v / 1e6).toFixed(0) + "M"} />
+                    <Tooltip formatter={(v) => (v == null ? "-" : fmtARS(v))} />
+                    <Legend wrapperStyle={{ fontSize: 12 }} />
+                    <Line type="monotone" dataKey="Galicia" stroke={BANK_COLORS.GaliciaCC} strokeWidth={2} dot={{ r: 3 }} connectNulls />
+                    <Line type="monotone" dataKey="Santander" stroke={BANK_COLORS.Santander} strokeWidth={2} dot={{ r: 3 }} connectNulls />
+                  </LineChart>
+                </ResponsiveContainer>
+              ) : (
+                <div style={{ fontSize: 12, color: "#9A9484" }}>No hay datos suficientes para graficar.</div>
+              )}
+            </Panel>
+          </div>
+        )}
+
+        {/* ---------------- GASTOS BANCARIOS ---------------- */}
+        {tab === "Gastos bancarios" && (
+          <div>
+            <SectionTitle eyebrow="Solapa GASTOS BANCARIOS" title="Ahorro impositivo — cheques depositados" />
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 24 }}>
+              <KpiCard label="Movimientos analizados" value={gastos.ahorro.movimientos} />
+              <KpiCard label="Monto total depositado" value={fmtARS(gastos.ahorro.montoTotal)} />
+              <KpiCard label="Ahorro impositivo total" value={fmtARS(gastos.ahorro.ahorroTotal)} tone="green" />
+            </div>
+
+            <Panel style={{ marginBottom: 24 }}>
+              <div style={{ fontSize: 13, fontWeight: 600, color: "#0E2238", marginBottom: 14 }}>Composición del ahorro</div>
+              <ResponsiveContainer width="100%" height={220}>
+                <BarChart data={ahorroBreakdown} margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#EFEDE4" />
+                  <XAxis dataKey="concepto" tick={{ fontSize: 11, fill: "#7A7566" }} />
+                  <YAxis tick={{ fontSize: 11, fill: "#7A7566" }} tickFormatter={(v) => (v / 1e6).toFixed(0) + "M"} />
+                  <Tooltip formatter={(v) => fmtARS(v)} />
+                  <Bar dataKey="monto" fill="#B8912F" radius={[3, 3, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </Panel>
+          </div>
+        )}
+
+        {/* ---------------- ASISTENTE IA ---------------- */}
+        {tab === "Asistente IA" && <AsistenteIAView />}
+
+      </div>
+    </div>
+  );
+}
